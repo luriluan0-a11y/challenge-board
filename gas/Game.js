@@ -6,7 +6,7 @@
 
 const PROOF_METHODS = ["사진", "링크", "글"];
 const PROOF_TEXT_MAX = 1000;
-const PROOF_PHOTO_MAX = 4_000_000; // 사진 데이터 글자 수 (약 3MB)
+const PROOF_PHOTO_MAX = 4000000; // 사진 데이터 글자 수 (약 3MB). Apps Script는 4_000_000 같은 숫자 구분자를 읽지 못한다.
 
 /** 보석 5종류. 확률은 시트 "설정"의 "확률 ○○" 줄에서 읽는다. */
 const GEMS = [
