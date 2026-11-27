@@ -1,7 +1,7 @@
 // 앱스 스크립트 본체(gas/Code.js + gas/Auth.js)를 가짜 구글 서비스 위에서 돌려 로그인 흐름 전체를 시험한다.
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import vm from "node:vm";
 
@@ -85,7 +85,8 @@ function load() {
     },
   };
   vm.createContext(ctx);
-  for (const f of ["../gas/Auth.js", "../gas/Code.js"]) vm.runInContext(readFileSync(new URL(f, import.meta.url), "utf8"), ctx);
+  const dir = new URL("../gas/", import.meta.url);
+  for (const f of readdirSync(dir).filter((n) => n.endsWith(".js")).sort()) vm.runInContext(readFileSync(new URL(f, dir), "utf8"), ctx);
 }
 const call = (body) => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify(body) } }).content);
 const sheet = (n) => ss.getSheetByName(n);

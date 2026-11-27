@@ -13,9 +13,10 @@ const { normalizeEmail, normalizeName, findStudent, checkTokenClaims, sessionExp
 const plain = (o) => JSON.parse(JSON.stringify(o));
 const decideLogin = (...a) => plain(ctx.decideLogin(...a));
 
+// 학생명단 줄은 제목 이름으로 읽은 객체 (_row = 시트의 줄 번호)
 const ROSTER = [
-  ["Kim.Student@gmail.com", "김학생", ""],
-  ["lee@example.com", "이 하 늘", "2026-11-13"],
+  { _row: 2, 이메일: "Kim.Student@gmail.com", 이름: "김학생", 이름확인: "" },
+  { _row: 3, 이메일: "lee@example.com", 이름: "이 하 늘", 이름확인: "2026-11-13" },
 ];
 const CLIENT_ID = "123-abc.apps.googleusercontent.com";
 const NOW = 1_763_000_000; // 초
@@ -31,7 +32,7 @@ test("이름은 모든 띄어쓰기를 지워서 비교한다", () => {
 
 test("명단에서 이메일로 학생을 찾는다 (대소문자 무시)", () => {
   const s = findStudent(ROSTER, "kim.student@gmail.com");
-  assert.equal(s.row, 0);
+  assert.equal(s.row, 2); // 시트의 줄 번호
   assert.equal(s.name, "김학생");
   assert.equal(s.nameVerified, false);
   assert.equal(findStudent(ROSTER, "lee@example.com").nameVerified, true);
@@ -42,7 +43,7 @@ test("명단에 없으면 null", () => {
 });
 
 test("빈 줄과 이메일 칸이 빈 줄은 건너뛴다", () => {
-  assert.equal(findStudent([["", "이름만", ""], ["kim.student@gmail.com", "김학생", ""]], "kim.student@gmail.com").row, 1);
+  assert.equal(findStudent([{ _row: 2, 이메일: "", 이름: "이름만" }, { _row: 3, 이메일: "kim.student@gmail.com", 이름: "김학생" }], "kim.student@gmail.com").row, 3);
 });
 
 const goodClaims = () => ({

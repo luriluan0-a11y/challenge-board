@@ -10,6 +10,7 @@ vm.runInContext(readFileSync(new URL("../gas/Game.js", import.meta.url), "utf8")
 const plain = (o) => JSON.parse(JSON.stringify(o));
 const fn = (name) => (...a) => plain(ctx[name](...a));
 const activeMissions = fn("activeMissions");
+const activeDaily = fn("activeDaily");
 const gemOdds = fn("gemOdds");
 const pickGem = fn("pickGem");
 const pointBalance = fn("pointBalance");
@@ -20,19 +21,55 @@ const SETTINGS = { "확률 투명": 40, "확률 흰색": 28, "확률 핑크": 18
 
 /* ── 미션 목록 ── */
 
+// 시트 줄은 제목 이름으로 읽은 객체로 받는다 (gas/Table.js의 readTable 결과).
+const mission = (ID, 이름, 설명, 인증방법, 사용) => ({ ID, 이름, 설명, 인증방법, 사용 });
+const daily = (ID, 이름, 이모지, 사용) => ({ ID, 이름, 이모지, 사용 });
+
 test("미션 시트에서 '사용'이 Y인 미션만 고르고, 인증방법을 정리한다", () => {
   const rows = [
-    ["portfolio", "포트폴리오", "설명1", "링크", "Y"],
-    ["resume", "이력서", "설명2", " 사진 ", "y"],
-    ["old", "옛 미션", "", "글", "N"],
-    ["", "ID 없음", "", "글", "Y"],
-    ["essay", "소감", "", "이상한값", "Y"],
+    mission("portfolio", "포트폴리오", "설명1", "링크", "Y"),
+    mission("resume", "이력서", "설명2", " 사진 ", "y"),
+    mission("old", "옛 미션", "", "글", "N"),
+    mission("", "ID 없음", "", "글", "Y"),
+    mission("essay", "소감", "", "이상한값", "Y"),
+    { ID: "no-desc", 이름: "설명 열 없음", 인증방법: "글", 사용: "Y" },
   ];
   assert.deepEqual(activeMissions(rows), [
     { id: "portfolio", name: "포트폴리오", desc: "설명1", method: "링크" },
     { id: "resume", name: "이력서", desc: "설명2", method: "사진" },
     { id: "essay", name: "소감", desc: "", method: "글" },
+    { id: "no-desc", name: "설명 열 없음", desc: "", method: "글" },
   ]);
+});
+
+/* ── 매일 챌린지 ── */
+
+test("매일챌린지 시트에서 '사용'이 Y인 항목만 순서대로 고른다", () => {
+  const rows = [
+    daily("exercise", "운동 30분", "🏃", "Y"),
+    daily("off", "꺼 둔 항목", "📕", "N"),
+    daily("", "ID 없음", "❓", "Y"),
+    daily(" study ", " 스터디 ", "", "y"),
+    daily(123, "숫자 ID", "🔢", "Y"),
+  ];
+  assert.deepEqual(activeDaily(rows), [
+    { id: "exercise", name: "운동 30분", emoji: "🏃" },
+    { id: "study", name: "스터디", emoji: "✅" },
+    { id: "123", name: "숫자 ID", emoji: "🔢" },
+  ]);
+});
+
+test("보너스 기록용 ID(모두체크)는 매일 챌린지 항목으로 쓰지 않는다", () => {
+  assert.equal(ctx.ALL_DONE_ID, "모두체크");
+  assert.deepEqual(activeDaily([daily("모두체크", "헷갈리는 항목", "🙃", "Y")]), []);
+});
+
+test("하루는 한국 시각 새벽 4시에 바뀐다", () => {
+  const kst = (y, mo, d, h, mi = 0) => Date.UTC(y, mo - 1, d, h - 9, mi);
+  assert.equal(ctx.dayKeyKST(kst(2026, 11, 27, 15)), "2026-11-27");
+  assert.equal(ctx.dayKeyKST(kst(2026, 11, 28, 3, 59)), "2026-11-27");
+  assert.equal(ctx.dayKeyKST(kst(2026, 11, 28, 4)), "2026-11-28");
+  assert.equal(ctx.dayKeyKST(kst(2027, 1, 1, 2)), "2026-12-31");
 });
 
 /* ── 인증 내용 확인 ── */
@@ -94,10 +131,16 @@ test("확률이 0%인 보석은 나오지 않는다", () => {
 
 /* ── 포인트 ── */
 
-test("포인트 = 미션 인증 수 × 미션 포인트 − 뽑기에 쓴 포인트", () => {
-  assert.deepEqual(pointBalance(3, 20, [30, 30]), { earned: 60, spent: 60, balance: 0 });
-  assert.deepEqual(pointBalance(0, 20, []), { earned: 0, spent: 0, balance: 0 });
-  assert.deepEqual(pointBalance(2, 20, ["30", ""]), { earned: 40, spent: 30, balance: 10 });
+const POINTS = { "매일 체크 포인트": 10, "모두 체크 보너스": 30, "미션 인증 포인트": 20 };
+
+test("포인트 = 체크×10 + 모두 체크 보너스×30 + 미션 인증×20 − 뽑기에 쓴 포인트", () => {
+  assert.deepEqual(pointBalance({ checks: 4, bonuses: 1, proofs: 3 }, POINTS, [30, 30]), { earned: 130, spent: 60, balance: 70 });
+  assert.deepEqual(pointBalance({ checks: 0, bonuses: 0, proofs: 0 }, POINTS, []), { earned: 0, spent: 0, balance: 0 });
+  assert.deepEqual(pointBalance({ proofs: 2 }, POINTS, ["30", ""]), { earned: 40, spent: 30, balance: 10 });
+});
+
+test("설정에 포인트 값이 비어 있으면 0점으로 센다", () => {
+  assert.deepEqual(pointBalance({ checks: 2, bonuses: 1, proofs: 1 }, { "미션 인증 포인트": "" }, []), { earned: 0, spent: 0, balance: 0 });
 });
 
 /* ── 내 보석함 ── */

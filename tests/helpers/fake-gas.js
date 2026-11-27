@@ -1,6 +1,6 @@
 // 앱스 스크립트 본체(gas/*.js)를 가짜 구글 서비스(시트·드라이브 등) 위에서 돌리는 도우미.
 // 파일 이름이 .test.js가 아니라서 npm test가 직접 실행하지 않는다.
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import vm from "node:vm";
 
@@ -111,8 +111,10 @@ export function createGas() {
     },
   };
   vm.createContext(ctx);
-  for (const f of ["../../gas/Auth.js", "../../gas/Game.js", "../../gas/Code.js"]) {
-    vm.runInContext(readFileSync(new URL(f, import.meta.url), "utf8"), ctx);
+  // gas 폴더의 파일을 모두 불러온다 (Apps Script도 프로젝트의 모든 파일을 한 공간에서 실행한다).
+  const dir = new URL("../../gas/", import.meta.url);
+  for (const f of readdirSync(dir).filter((n) => n.endsWith(".js")).sort()) {
+    vm.runInContext(readFileSync(new URL(f, dir), "utf8"), ctx);
   }
 
   const sheet = (n) => ss.getSheetByName(n);
