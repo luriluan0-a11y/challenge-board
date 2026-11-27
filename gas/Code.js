@@ -5,9 +5,12 @@
  *   - 이 파일 → "Code.gs"
  *   - gas/Auth.js → 새 스크립트 파일 "Auth.gs"
  *   - gas/Game.js → 새 스크립트 파일 "Game.gs"
+ *   - gas/Table.js → 새 스크립트 파일 "Table.gs"
  * 처음 한 번: 시트 메뉴 "챌린지보드 → 처음 설정" (또는 편집기에서 setupSheets 실행)
  *
- * 계산은 Auth.gs(명단 대조, 토큰 확인, 세션 만료)와 Game.gs(미션 확인, 보석 확률, 포인트)에 있고 Node 테스트로 검사한다.
+ * 계산은 Auth.gs(명단 대조, 토큰 확인, 세션 만료), Game.gs(매일 챌린지, 미션 확인, 보석 확률, 포인트),
+ * Table.gs(시트를 열 번호가 아니라 첫 줄 제목으로 읽고 쓰기)에 있고 Node 테스트로 검사한다.
+ * 선생님이 미션·챌린지를 더하거나 열 순서를 바꿔도 이 코드는 고치지 않는다.
  * 이 파일은 시트 읽기·쓰기와 요청 처리만 한다.
  */
 
@@ -78,6 +81,8 @@ const MESSAGES = {
   NOT_FOUND: "인증 사진을 찾지 못했어요.",
   NOT_ENOUGH_POINTS: "포인트가 모자라요. 미션을 인증해서 포인트를 모아 주세요.",
   GEMS_NOT_READY: "선생님이 보석 확률을 정하는 중이에요. (설정의 확률 합이 100이 아니에요)",
+  NO_CHALLENGE: "없거나 꺼 둔 챌린지예요. 화면을 새로 고쳐 주세요.",
+  POINTS_SPENT: "이미 보석 뽑기에 쓴 포인트라 체크를 취소할 수 없어요.",
 };
 
 /* ───────── 시트 메뉴와 처음 설정 ───────── */
@@ -135,6 +140,8 @@ function doPost(e) {
       case "login": return json_(login_(req));
       case "me": return json_(me_(req));
       case "logout": return json_(logout_(req));
+      case "today": return json_(withStudent_(req, today_));
+      case "check": return json_(withStudent_(req, check_));
       case "missions": return json_(withStudent_(req, missions_));
       case "submitProof": return json_(withStudent_(req, submitProof_));
       case "gallery": return json_(withStudent_(req, gallery_));
@@ -145,6 +152,8 @@ function doPost(e) {
     }
   } catch (err) {
     console.error(err);
+    // 선생님이 시트에서 꼭 필요한 열을 지운 경우: 어느 탭의 어느 열인지 알려 준다.
+    if (err && err.userCode) return json_({ ok: false, code: err.userCode, message: err.userMessage });
     return fail_("SERVER_ERROR");
   }
 }
@@ -161,8 +170,8 @@ function login_(req) {
   const tokenError = checkTokenClaims(claims, clientId, Math.floor(Date.now() / 1000));
   if (tokenError) return failObj_(tokenError === "SERVER_NOT_CONFIGURED" ? tokenError : "INVALID_TOKEN");
 
-  const rosterSheet = sheet_(SHEETS.roster.name);
-  const student = findStudent(rosterRows_(rosterSheet), claims.email);
+  const roster = table_("roster");
+  const student = findStudent(roster.rows, claims.email);
   const decision = decideLogin(student, req.name);
   if (decision.code !== "OK") {
     const out = failObj_(decision.code);
@@ -174,15 +183,15 @@ function login_(req) {
   lock.waitLock(10000);
   try {
     if (decision.markVerified) {
-      rosterSheet.getRange(student.row + 2, 3).setValue(Utilities.formatDate(new Date(), "Asia/Seoul", "yyyy-MM-dd HH:mm"));
+      const col = roster.header.indexOf("이름확인") + 1;
+      roster.sheet.getRange(student.row, col).setValue(Utilities.formatDate(new Date(), "Asia/Seoul", "yyyy-MM-dd HH:mm"));
     }
     const days = Number(settings["세션 유지 일수"]) || 14;
     const token = Utilities.getUuid() + Utilities.getUuid();
     const now = Date.now();
-    const sessions = sheet_(SHEETS.sessions.name);
-    removeExpiredSessions_(sessions, now);
-    sessions.appendRow([sha256_(token), student.email, sessionExpiry(now, days), new Date(now)]);
-    return { ok: true, session: token, student: { name: student.name, email: student.email }, semester: String(settings["학기"] || "") };
+    removeExpiredSessions_(now);
+    append_("sessions", { "토큰해시": sha256_(token), "이메일": student.email, "만료(ms)": sessionExpiry(now, days), "만든시각": new Date(now) });
+    return { ok: true, session: token, student: { name: student.name, email: student.email }, semester: semesterOf_(settings) };
   } finally {
     lock.releaseLock();
   }
@@ -192,17 +201,14 @@ function login_(req) {
 function me_(req) {
   const student = studentFromSession_(req.session);
   if (!student) return failObj_("SESSION_EXPIRED");
-  return { ok: true, student: { name: student.name, email: student.email }, semester: String(readSettings_()["학기"] || "") };
+  return { ok: true, student: { name: student.name, email: student.email }, semester: semesterOf_(readSettings_()) };
 }
 
 function logout_(req) {
   if (!req.session) return { ok: true };
-  const sessions = sheet_(SHEETS.sessions.name);
   const hash = sha256_(String(req.session));
-  const values = sessions.getDataRange().getValues();
-  for (let i = values.length - 1; i >= 1; i--) {
-    if (values[i][0] === hash) sessions.deleteRow(i + 1);
-  }
+  const t = table_("sessions");
+  deleteRows_(t.sheet, t.rows.filter((r) => r["토큰해시"] === hash));
   return { ok: true };
 }
 
@@ -210,20 +216,10 @@ function logout_(req) {
 function studentFromSession_(token) {
   if (!token) return null;
   const hash = sha256_(String(token));
-  const values = sheet_(SHEETS.sessions.name).getDataRange().getValues();
   const now = Date.now();
-  for (let i = 1; i < values.length; i++) {
-    const [h, email, expires] = values[i];
-    if (h === hash && isSessionValid(expires, now)) {
-      return findStudent(rosterRows_(sheet_(SHEETS.roster.name)), email);
-    }
-  }
-  return null;
+  const s = rows_("sessions").find((r) => r["토큰해시"] === hash && isSessionValid(r["만료(ms)"], now));
+  return s ? findStudent(rows_("roster"), s["이메일"]) : null;
 }
-
-/* ───────── 미션 ───────── */
-
-const PROOF_FOLDER_KEY = "PROOF_FOLDER_ID";
 
 /** 세션을 확인한 뒤에만 handler(req, student, settings)를 부른다. */
 function withStudent_(req, handler) {
@@ -236,35 +232,112 @@ function semesterOf_(settings) {
   return String(settings["학기"] || "");
 }
 
-/** 이번 학기 미션인증 줄: [학기, 이메일, 미션ID, 종류, 내용, 파일ID, 시각] */
-function proofRows_(semester) {
-  return dataRows_(SHEETS.proofs.name).filter((r) => String(r[0]) === semester);
+/* ───────── 기록 읽기 (이번 학기, 나) ───────── */
+
+/** 이번 학기 줄만. 기록 탭(체크기록·미션인증·보석뽑기)은 모두 "학기" 열이 있다. */
+function semesterRows_(key, semester) {
+  return rows_(key).filter((r) => String(r["학기"]) === semester);
 }
 
-/** 이번 학기 보석뽑기 줄: [학기, 이메일, 보석, 점수, 사용포인트, 시각] */
-function drawRows_(semester) {
-  return dataRows_(SHEETS.draws.name).filter((r) => String(r[0]) === semester);
-}
+const mine_ = (rows, email) => rows.filter((r) => normalizeEmail(r["이메일"]) === email);
 
-/** 내 포인트 (미션 인증 − 뽑기). 매일 체크는 아직 각자 브라우저에 있어 포함하지 않는다. */
+/** 내 포인트 = 매일 체크 + 모두 체크 보너스 + 미션 인증 − 뽑기. */
 function myPoints_(email, settings) {
   const sem = semesterOf_(settings);
-  const proofs = proofRows_(sem).filter((r) => normalizeEmail(r[1]) === email).length;
-  const spent = drawRows_(sem).filter((r) => normalizeEmail(r[1]) === email).map((r) => r[4]);
-  return pointBalance(proofs, settings["미션 인증 포인트"], spent);
+  const checks = mine_(semesterRows_("checks", sem), email);
+  const bonuses = checks.filter((r) => String(r["챌린지ID"]) === ALL_DONE_ID).length;
+  const proofs = mine_(semesterRows_("proofs", sem), email).length;
+  const spent = mine_(semesterRows_("draws", sem), email).map((r) => r["사용포인트"]);
+  return pointBalance({ checks: checks.length - bonuses, bonuses: bonuses, proofs: proofs }, settings, spent);
 }
+
+/* ───────── 오늘 (매일 챌린지) ───────── */
+
+/** 지금 시각. 테스트에서 바꿔 끼울 수 있게 함수로 둔다. */
+function now_() {
+  return Date.now();
+}
+
+/** 내 오늘 체크기록 줄 (시트가 날짜 칸을 날짜 형식으로 바꿔 저장했어도 읽는다). */
+function myDayChecks_(rows, email, day) {
+  return mine_(rows, email).filter((r) => dayText_(r["날짜"]) === day);
+}
+
+function today_(req, student, settings) {
+  const sem = semesterOf_(settings);
+  const day = dayKeyKST(now_());
+  const mine = myDayChecks_(semesterRows_("checks", sem), student.email, day);
+  const done = {};
+  mine.forEach((r) => { done[String(r["챌린지ID"]).trim()] = true; });
+  const items = activeDaily(rows_("daily")).map((i) => Object.assign({}, i, { done: Boolean(done[i.id]) }));
+  const doneCount = items.filter((i) => i.done).length;
+  const checkPoints = Number(settings["매일 체크 포인트"]) || 0;
+  const bonusPoints = Number(settings["모두 체크 보너스"]) || 0;
+  const bonuses = mine.filter((r) => String(r["챌린지ID"]) === ALL_DONE_ID).length;
+  return {
+    ok: true,
+    day: day,
+    items: items,
+    done: doneCount,
+    total: items.length,
+    complete: items.length > 0 && doneCount === items.length,
+    checkPoints: checkPoints,
+    bonusPoints: bonusPoints,
+    todayPoints: (mine.length - bonuses) * checkPoints + bonuses * bonusPoints,
+    points: myPoints_(student.email, settings),
+  };
+}
+
+/** 체크를 켜고 끈다. 그날 모두 체크하면 보너스 줄(챌린지ID "모두체크")을 한 번 더한다. */
+function check_(req, student, settings) {
+  const items = activeDaily(rows_("daily"));
+  const item = items.find((i) => i.id === String(req.challengeId || "").trim());
+  if (!item) return failObj_("NO_CHALLENGE");
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const sem = semesterOf_(settings);
+    const day = dayKeyKST(now_());
+    const t = table_("checks");
+    const mine = myDayChecks_(t.rows.filter((r) => String(r["학기"]) === sem), student.email, day);
+    const same = mine.filter((r) => String(r["챌린지ID"]).trim() === item.id);
+    const bonusRows = mine.filter((r) => String(r["챌린지ID"]) === ALL_DONE_ID);
+
+    if (same.length) {
+      // 취소: 이미 뽑기에 쓴 포인트까지 되돌릴 수는 없다.
+      const lose = same.length * (Number(settings["매일 체크 포인트"]) || 0) + bonusRows.length * (Number(settings["모두 체크 보너스"]) || 0);
+      if (myPoints_(student.email, settings).balance - lose < 0) return failObj_("POINTS_SPENT");
+      deleteRows_(t.sheet, same.concat(bonusRows));
+    } else {
+      const row = { "학기": sem, "날짜": day, "이메일": student.email, "챌린지ID": item.id, "시각": new Date() };
+      t.sheet.appendRow(rowFromObject(t.header, row));
+      const done = {};
+      mine.forEach((r) => { done[String(r["챌린지ID"]).trim()] = true; });
+      done[item.id] = true;
+      if (!bonusRows.length && items.every((i) => done[i.id])) {
+        t.sheet.appendRow(rowFromObject(t.header, Object.assign({}, row, { "챌린지ID": ALL_DONE_ID })));
+      }
+    }
+    return today_(req, student, settings);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/* ───────── 미션 ───────── */
+
+const PROOF_FOLDER_KEY = "PROOF_FOLDER_ID";
 
 function missions_(req, student, settings) {
   const done = {};
-  proofRows_(semesterOf_(settings)).forEach((r) => {
-    if (normalizeEmail(r[1]) === student.email) done[String(r[2])] = true;
-  });
-  const list = activeMissions(dataRows_(SHEETS.missions.name)).map((m) => Object.assign({}, m, { done: Boolean(done[m.id]) }));
+  mine_(semesterRows_("proofs", semesterOf_(settings)), student.email).forEach((r) => { done[String(r["미션ID"])] = true; });
+  const list = activeMissions(rows_("missions")).map((m) => Object.assign({}, m, { done: Boolean(done[m.id]) }));
   return { ok: true, missions: list, points: myPoints_(student.email, settings), missionPoints: Number(settings["미션 인증 포인트"]) || 0 };
 }
 
 function submitProof_(req, student, settings) {
-  const mission = activeMissions(dataRows_(SHEETS.missions.name)).find((m) => m.id === String(req.missionId || ""));
+  const mission = activeMissions(rows_("missions")).find((m) => m.id === String(req.missionId || ""));
   if (!mission) return failObj_("NO_MISSION");
   const problem = checkProof(mission.method, req.content);
   if (problem) return failObj_(problem);
@@ -274,7 +347,7 @@ function submitProof_(req, student, settings) {
   lock.waitLock(20000);
   try {
     const sem = semesterOf_(settings);
-    const already = proofRows_(sem).some((r) => normalizeEmail(r[1]) === student.email && String(r[2]) === mission.id);
+    const already = mine_(semesterRows_("proofs", sem), student.email).some((r) => String(r["미션ID"]) === mission.id);
     if (already) return failObj_("ALREADY_DONE");
 
     let text = content;
@@ -285,7 +358,7 @@ function submitProof_(req, student, settings) {
       fileId = proofFolder_().createFile(Utilities.newBlob(Utilities.base64Decode(m[3]), m[1], name)).getId();
       text = "";
     }
-    sheet_(SHEETS.proofs.name).appendRow([sem, student.email, mission.id, mission.method, text, fileId, new Date()]);
+    append_("proofs", { "학기": sem, "이메일": student.email, "미션ID": mission.id, "종류": mission.method, "내용": text, "파일ID": fileId, "시각": new Date() });
     return { ok: true, points: myPoints_(student.email, settings) };
   } finally {
     lock.releaseLock();
@@ -307,19 +380,20 @@ function proofFolder_() {
 /** 같은 반 인증 모음 (최신 60개). 이메일은 내보내지 않는다. */
 function gallery_(req, student, settings) {
   const names = {};
-  rosterRows_(sheet_(SHEETS.roster.name)).forEach((r) => { names[normalizeEmail(r[0])] = String(r[1] || "").trim(); });
+  rows_("roster").forEach((r) => { names[normalizeEmail(r["이메일"])] = String(r["이름"] || "").trim(); });
   const missionNames = {};
-  dataRows_(SHEETS.missions.name).forEach((r) => { missionNames[String(r[0])] = String(r[1] || ""); });
-  const items = proofRows_(semesterOf_(settings)).slice(-60).reverse().map((r) => {
-    const email = normalizeEmail(r[1]);
+  rows_("missions").forEach((r) => { missionNames[String(r["ID"]).trim()] = String(r["이름"] || ""); });
+  const items = semesterRows_("proofs", semesterOf_(settings)).slice(-60).reverse().map((r) => {
+    const email = normalizeEmail(r["이메일"]);
+    const time = r["시각"];
     return {
       name: names[email] || "(명단에서 빠진 학생)",
       mine: email === student.email,
-      missionName: missionNames[String(r[2])] || String(r[2]),
-      kind: String(r[3]),
-      content: String(r[4] || ""),
-      fileId: String(r[5] || ""),
-      time: r[6] instanceof Date ? Utilities.formatDate(r[6], "Asia/Seoul", "MM.dd HH:mm") : String(r[6] || ""),
+      missionName: missionNames[String(r["미션ID"])] || String(r["미션ID"]),
+      kind: String(r["종류"]),
+      content: String(r["내용"] || ""),
+      fileId: String(r["파일ID"] || ""),
+      time: time instanceof Date ? Utilities.formatDate(time, "Asia/Seoul", "MM.dd HH:mm") : String(time || ""),
     };
   });
   return { ok: true, items: items };
@@ -328,7 +402,7 @@ function gallery_(req, student, settings) {
 /** 인증 사진 한 장. 미션인증 기록에 있는 파일만 연다 (선생님 드라이브의 다른 파일은 열 수 없게). */
 function proofImage_(req) {
   const fileId = String(req.fileId || "");
-  if (!fileId || !dataRows_(SHEETS.proofs.name).some((r) => String(r[5]) === fileId)) return failObj_("NOT_FOUND");
+  if (!fileId || !rows_("proofs").some((r) => String(r["파일ID"]) === fileId)) return failObj_("NOT_FOUND");
   let blob;
   try { blob = DriveApp.getFileById(fileId).getBlob(); } catch (e) { return failObj_("NOT_FOUND"); }
   return { ok: true, dataUrl: `data:${blob.getContentType()};base64,${Utilities.base64Encode(blob.getBytes())}` };
@@ -337,7 +411,7 @@ function proofImage_(req) {
 /* ───────── 보석 ───────── */
 
 function myGemKeys_(email, settings) {
-  return drawRows_(semesterOf_(settings)).filter((r) => normalizeEmail(r[1]) === email).map((r) => String(r[2]));
+  return mine_(semesterRows_("draws", semesterOf_(settings)), email).map((r) => String(r["보석"]));
 }
 
 function gems_(req, student, settings) {
@@ -363,7 +437,7 @@ function draw_(req, student, settings) {
   try {
     if (myPoints_(student.email, settings).balance < cost) return failObj_("NOT_ENOUGH_POINTS");
     const gem = pickGem(odds, random_());
-    sheet_(SHEETS.draws.name).appendRow([semesterOf_(settings), student.email, gem.key, gem.score, cost, new Date()]);
+    append_("draws", { "학기": semesterOf_(settings), "이메일": student.email, "보석": gem.key, "점수": gem.score, "사용포인트": cost, "시각": new Date() });
     return {
       ok: true,
       gem: gem,
@@ -380,11 +454,49 @@ function random_() {
   return Math.random();
 }
 
-/* ───────── 도우미 ───────── */
+/* ───────── 시트 읽기·쓰기 (열은 제목 이름으로 찾는다) ───────── */
 
-/** 제목 줄을 뺀 모든 줄. */
-function dataRows_(name) {
-  return sheet_(name).getDataRange().getValues().slice(1);
+/** 없어도 되는 열. 나머지 제목은 시트에 꼭 있어야 한다. */
+const OPTIONAL_COLUMNS = ["메모", "설명"];
+
+/** SHEETS의 탭 하나를 제목으로 읽는다: { sheet, header, rows }. 꼭 필요한 열이 없으면 오류를 던진다. */
+function table_(key) {
+  const def = SHEETS[key];
+  const sh = sheet_(def.name);
+  const need = def.header.filter((h) => OPTIONAL_COLUMNS.indexOf(h) === -1);
+  const t = readTable(sh.getDataRange().getValues(), need);
+  if (t.missing.length) {
+    const err = new Error(`"${def.name}" 탭에 열이 없음: ${t.missing.join(", ")}`);
+    err.userCode = "SHEET_COLUMN_MISSING";
+    err.userMessage = `시트 "${def.name}" 탭에 "${t.missing.join('", "')}" 열이 없어요. 선생님께 알려 주세요. (열 이름은 첫 줄에 있어야 해요)`;
+    throw err;
+  }
+  return { sheet: sh, header: t.header, rows: t.rows };
+}
+
+function rows_(key) {
+  return table_(key).rows;
+}
+
+/** 한 줄 더하기. 값은 시트의 제목 순서에 맞춰 넣는다. */
+function append_(key, obj) {
+  const t = table_(key);
+  t.sheet.appendRow(rowFromObject(t.header, obj));
+}
+
+/** 줄 지우기. 아래 줄부터 지워야 위 줄 번호가 밀리지 않는다. */
+function deleteRows_(sh, rows) {
+  rows.map((r) => r._row).sort((a, b) => b - a).forEach((n) => sh.deleteRow(n));
+}
+
+/** 날짜 칸 값을 YYYY-MM-DD 글자로. 구글 시트가 글자를 날짜 형식으로 바꿔 저장한 경우도 읽는다. */
+function dayText_(v) {
+  if (Object.prototype.toString.call(v) === "[object Date]") {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const tz = ss.getSpreadsheetTimeZone ? ss.getSpreadsheetTimeZone() : "Asia/Seoul";
+    return Utilities.formatDate(v, tz, "yyyy-MM-dd");
+  }
+  return String(v || "").trim();
 }
 
 function fetchTokenInfo_(idToken) {
@@ -394,26 +506,19 @@ function fetchTokenInfo_(idToken) {
   try { return JSON.parse(res.getContentText()); } catch (e) { return null; }
 }
 
-function rosterRows_(sh) {
-  const last = sh.getLastRow();
-  if (last < 2) return [];
-  return sh.getRange(2, 1, last - 1, 3).getValues();
-}
-
+/** 설정 탭: "항목" 열의 이름 → "값" 열의 값. */
 function readSettings_() {
-  const sh = sheet_(SHEETS.settings.name);
   const out = {};
-  const last = sh.getLastRow();
-  if (last < 2) return out;
-  sh.getRange(2, 1, last - 1, 2).getValues().forEach(([k, v]) => { if (k) out[String(k).trim()] = v; });
+  rows_("settings").forEach((r) => {
+    const k = String(r["항목"] || "").trim();
+    if (k) out[k] = r["값"];
+  });
   return out;
 }
 
-function removeExpiredSessions_(sh, now) {
-  const values = sh.getDataRange().getValues();
-  for (let i = values.length - 1; i >= 1; i--) {
-    if (!isSessionValid(values[i][2], now)) sh.deleteRow(i + 1);
-  }
+function removeExpiredSessions_(now) {
+  const t = table_("sessions");
+  deleteRows_(t.sheet, t.rows.filter((r) => !isSessionValid(r["만료(ms)"], now)));
 }
 
 function sheet_(name) {

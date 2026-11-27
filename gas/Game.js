@@ -17,21 +17,46 @@ const GEMS = [
   { key: "검은색", name: "검은 진주", emoji: "⚫", score: 5 },
 ];
 
-/** 미션 시트 줄([ID, 이름, 설명, 인증방법, 사용])에서 사용 중인 미션만. 인증방법이 이상하면 "글". */
+/** 체크기록에서 "그날 모두 체크 보너스"를 적는 줄의 챌린지ID. 매일 챌린지 항목 ID로는 쓰지 않는다. */
+var ALL_DONE_ID = "모두체크"; // var: 테스트(vm)에서도 읽을 수 있게
+const DAY_START_HOUR = 4; // 하루가 바뀌는 시각 (한국 시각 새벽 4시)
+
+const text_ = (v) => String(v === undefined || v === null ? "" : v).trim();
+const isOn_ = (v) => text_(v).toUpperCase() === "Y";
+
+/** 미션 시트 줄({ ID, 이름, 설명, 인증방법, 사용 })에서 사용 중인 미션만. 인증방법이 이상하면 "글". */
 function activeMissions(rows) {
   const out = [];
   rows.forEach((r) => {
-    const id = String(r[0] || "").trim();
-    if (!id || String(r[4] || "").trim().toUpperCase() !== "Y") return;
-    const method = String(r[3] || "").trim();
+    const id = text_(r["ID"]);
+    if (!id || !isOn_(r["사용"])) return;
+    const method = text_(r["인증방법"]);
     out.push({
       id: id,
-      name: String(r[1] || "").trim(),
-      desc: String(r[2] || "").trim(),
+      name: text_(r["이름"]),
+      desc: text_(r["설명"]),
       method: PROOF_METHODS.indexOf(method) === -1 ? "글" : method,
     });
   });
   return out;
+}
+
+/** 매일챌린지 시트 줄({ ID, 이름, 이모지, 사용 })에서 사용 중인 항목만, 시트 순서대로. 이모지가 비면 ✅. */
+function activeDaily(rows) {
+  const out = [];
+  rows.forEach((r) => {
+    const id = text_(r["ID"]);
+    if (!id || id === ALL_DONE_ID || !isOn_(r["사용"])) return;
+    out.push({ id: id, name: text_(r["이름"]), emoji: text_(r["이모지"]) || "✅" });
+  });
+  return out;
+}
+
+/** 시각(밀리초)을 기록용 날짜(YYYY-MM-DD, 한국 시각)로. 새벽 4시 전은 전날로 센다. 한국은 서머타임이 없다. */
+function dayKeyKST(ms) {
+  const d = new Date(ms + (9 - DAY_START_HOUR) * 60 * 60 * 1000);
+  const pad = (n) => (n < 10 ? "0" : "") + n;
+  return d.getUTCFullYear() + "-" + pad(d.getUTCMonth() + 1) + "-" + pad(d.getUTCDate());
 }
 
 /** 인증 내용 확인. 문제가 없으면 null, 있으면 오류 코드. */
@@ -76,9 +101,14 @@ function pickGem(odds, r) {
   return odds[odds.length - 1];
 }
 
-/** 포인트 = 미션 인증 수 × 미션 포인트 − 뽑기에 쓴 포인트. */
-function pointBalance(proofCount, missionPoints, spentList) {
-  const earned = proofCount * (Number(missionPoints) || 0);
+/**
+ * 포인트 = 매일 체크 수 × 체크 포인트 + 모두 체크 날 수 × 보너스 + 미션 인증 수 × 미션 포인트 − 뽑기에 쓴 포인트.
+ * counts: { checks, bonuses, proofs }, settings: 시트 "설정" 값 (빈칸은 0점).
+ */
+function pointBalance(counts, settings, spentList) {
+  const pts = (k) => Number(settings && settings[k]) || 0;
+  const n = (k) => Number(counts && counts[k]) || 0;
+  const earned = n("checks") * pts("매일 체크 포인트") + n("bonuses") * pts("모두 체크 보너스") + n("proofs") * pts("미션 인증 포인트");
   const spent = spentList.reduce((a, x) => a + (Number(x) || 0), 0);
   return { earned: earned, spent: spent, balance: earned - spent };
 }

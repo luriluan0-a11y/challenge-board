@@ -14,16 +14,16 @@ function normalizeName(name) {
 }
 
 /**
- * 학생명단(2차원 배열: [이메일, 이름, 이름확인])에서 이메일로 학생을 찾는다.
- * 찾으면 { row(0부터), email, name, nameVerified }, 없으면 null.
+ * 학생명단 줄(제목으로 읽은 객체: { _row, 이메일, 이름, 이름확인 })에서 이메일로 학생을 찾는다.
+ * 찾으면 { row(시트의 줄 번호), email, name, nameVerified }, 없으면 null.
  */
 function findStudent(rows, email) {
   const target = normalizeEmail(email);
   if (!target) return null;
   for (let i = 0; i < rows.length; i++) {
-    const [rowEmail, name, verified] = rows[i];
-    if (normalizeEmail(rowEmail) === target) {
-      return { row: i, email: target, name: String(name || "").trim(), nameVerified: Boolean(String(verified || "").trim()) };
+    const r = rows[i];
+    if (normalizeEmail(r["이메일"]) === target) {
+      return { row: r._row, email: target, name: String(r["이름"] || "").trim(), nameVerified: Boolean(String(r["이름확인"] || "").trim()) };
     }
   }
   return null;
