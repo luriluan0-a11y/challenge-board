@@ -1,34 +1,16 @@
-// 화면 연결. 계산은 core.js, 저장은 storage.js에 맡기고 여기서는 그리기와 클릭 처리만 한다.
-import { dayKey, activeItems, completion, toggleCheck, setCount, setMemo, dayPoints, earnedPoints } from "./core.js";
-import { loadState, saveState, STORAGE_KEY } from "./storage.js";
+// 화면 연결. 계산은 daily.js·game.js, 저장은 서버(gas/)에 맡기고 여기서는 그리기와 클릭 처리만 한다.
+// 매일 체크와 포인트는 서버(시트 "체크기록")에 저장한다. 브라우저에는 로그인 세션만 저장한다.
+import { dayKey } from "./core.js";
 import { callApi, loadSession, saveSession, clearSession, loginStep } from "./auth.js";
 import { API_URL, GOOGLE_CLIENT_ID } from "./config.js";
 import { fitSize, gemSlots, drawState, proofForm } from "./game.js";
+import { todayView, toggleLocal, dateTitle } from "./daily.js";
 
 const $ = (id) => document.getElementById(id);
-const WEEKDAYS = "일월화수목금토";
 
 let storage;
 try { storage = window.localStorage; } catch { storage = null; }
-const memoryStore = { data: {}, getItem(k) { return k in this.data ? this.data[k] : null; }, setItem(k, v) { this.data[k] = String(v); } };
-
-const loaded = loadState(storage ?? memoryStore);
-let state = loaded.state;
-let canSave = Boolean(storage) && loaded.ok;
-
-if (!loaded.ok) {
-  // 읽지 못한 원래 기록을 덮어쓰지 않도록 따로 보관해 둔다.
-  try {
-    const raw = storage?.getItem(STORAGE_KEY);
-    if (raw) storage.setItem(`${STORAGE_KEY}-broken-${Date.now()}`, raw);
-    canSave = Boolean(storage);
-  } catch { canSave = false; }
-  showBanner(canSave
-    ? "저장된 기록을 읽지 못해 새로 시작했어요. 원래 기록은 따로 보관해 두었어요."
-    : "이 브라우저에서는 기록을 저장할 수 없어요 (사생활 보호 모드 등). 창을 닫으면 기록이 사라져요.");
-} else if (!storage) {
-  showBanner("이 브라우저에서는 기록을 저장할 수 없어요. 창을 닫으면 기록이 사라져요.");
-}
+if (!storage) showBanner("이 브라우저는 로그인을 기억하지 못해요 (사생활 보호 모드 등). 체크는 서버에 저장돼요.");
 
 function showBanner(text) {
   const b = $("banner");
@@ -36,131 +18,123 @@ function showBanner(text) {
   b.hidden = false;
 }
 
-const today = () => dayKey(new Date(), state.settings.dayStartHour);
+/* ───────── 오늘 탭 (서버) ───────── */
+let daily = null;   // 서버가 준 마지막 today 답 (또는 답을 기다리는 동안의 임시 답)
+let pending = 0;    // 보내는 중인 체크 요청 수
+let checkQueue = Promise.resolve(); // 체크 요청은 누른 순서대로 하나씩 보낸다
 
-function commit(next) {
-  const day = today();
-  const wasComplete = isComplete(state, day);
-  state = next;
-  if (canSave && !saveState(storage, state)) {
-    canSave = false;
-    showBanner("기록을 저장하지 못했어요. 저장 공간이 꽉 찼거나 막혀 있을 수 있어요.");
-  }
-  render();
-  if (!wasComplete && isComplete(state, day)) celebrate();
+const localDay = () => dayKey(new Date(), 4); // 서버와 같은 규칙: 새벽 4시에 하루가 바뀜
+
+function setWallet(points) {
+  if (!points) return;
+  $("earned").textContent = Number(points.earned || 0).toLocaleString("ko-KR");
 }
 
-function isComplete(s, day) {
-  const c = completion(s, day);
-  return c.total > 0 && c.done === c.total;
+async function loadToday() {
+  if (pending) return;
+  const res = await authed({ action: "today" });
+  if (pending) return; // 기다리는 동안 체크를 눌렀으면 그 답을 따른다
+  if (!res.ok) { setMsg("todayMsg", res.message); if (!daily) renderLoading(res.message); return; }
+  setMsg("todayMsg", "");
+  daily = res;
+  render();
+}
+
+function onCheck(id) {
+  if (!daily) return;
+  const wasComplete = daily.complete;
+  daily = toggleLocal(daily, id);
+  render();
+  if (!wasComplete && daily.complete) celebrate();
+  pending++;
+  checkQueue = checkQueue.then(async () => {
+    let res;
+    try { res = await authed({ action: "check", challengeId: id }); }
+    catch { res = { ok: false, message: "서버에 연결하지 못했어요. 잠시 뒤 다시 시도해 주세요." }; }
+    pending--;
+    if (res.ok) {
+      setMsg("todayMsg", "");
+      if (!pending) { daily = res; render(); }
+    } else {
+      setMsg("todayMsg", res.message);
+      if (!pending) loadToday(); // 화면을 서버 기록으로 되돌린다
+    }
+  });
 }
 
 function celebrate() {
   const box = $("celebrate");
-  $("bonusPts").textContent = state.settings.points.allBonus;
+  $("bonusPts").textContent = daily?.bonusPoints ?? 0;
   box.hidden = false;
   clearTimeout(celebrate.timer);
   celebrate.timer = setTimeout(() => { box.hidden = true; }, 2200);
 }
 $("celebrate").addEventListener("click", () => { $("celebrate").hidden = true; });
 
+function renderLoading(text = "오늘 항목을 불러오는 중…") {
+  const list = $("items");
+  list.replaceChildren();
+  const li = document.createElement("li");
+  li.className = "loading-card";
+  li.textContent = text;
+  list.appendChild(li);
+}
+
 function render() {
-  const day = today();
-  const [y, m, d] = day.split("-").map(Number);
-  const weekday = WEEKDAYS[new Date(y, m - 1, d).getDay()];
-  $("dateTitle").textContent = `${y}.${String(m).padStart(2, "0")}.${String(d).padStart(2, "0")} (${weekday})`;
+  $("dateTitle").textContent = dateTitle(daily?.day);
+  if (!daily) { renderLoading(); return; }
 
-  const c = completion(state, day);
-  const pct = Math.round(c.rate * 100);
-  const complete = isComplete(state, day);
-  $("pct").textContent = `${pct}%`;
-  $("doneText").textContent = `${c.done} / ${c.total}`;
-  renderCoins(day);
-  $("todayPoints").textContent = `+${dayPoints(state, day)}`;
-  const applyItem = activeItems(state, day).find((i) => i.kind === "count");
-  const applied = applyItem ? (state.days[day]?.counts?.[applyItem.id] ?? 0) : 0;
-  $("applyCount").textContent = `${applied}건`;
-  $("nextGoal").textContent = complete ? "오늘의 보물을 모두 찾았어요! 🏴‍☠️" : `금화 ${c.total - c.done}개 남음`;
-  $("stamp").hidden = !complete;
-  $("stampEmpty").hidden = complete;
-  $("stampBox").classList.toggle("done", complete);
-  $("itemCount").textContent = `${c.total}개`;
-  $("earned").textContent = earnedPoints(state).toLocaleString("ko-KR");
+  const v = todayView(daily);
+  $("pct").textContent = `${v.pct}%`;
+  $("doneText").textContent = v.doneText;
+  $("todayPoints").textContent = v.todayPoints;
+  $("myPoints").textContent = v.balance.toLocaleString("ko-KR");
+  $("nextGoal").textContent = v.nextGoal;
+  $("stamp").hidden = !v.complete;
+  $("stampEmpty").hidden = v.complete;
+  $("stampBox").classList.toggle("done", v.complete);
+  $("itemCount").textContent = `${v.items.length}개`;
+  setWallet(daily.points);
 
-  renderItems(day);
-
-  const memo = $("memo");
-  if (document.activeElement !== memo) memo.value = state.days[day]?.memo ?? "";
+  renderCoins(v.items);
+  renderItems(v.items);
 }
 
 /* 탁자 위 금화: 항목 하나에 금화 하나, 체크하면 금화가 뒤집혀 금색이 된다 */
-function renderCoins(day) {
-  const checks = state.days[day]?.checks ?? {};
+function renderCoins(items) {
   const box = $("coins");
   box.replaceChildren();
-  for (const item of activeItems(state, day)) {
+  for (const item of items) {
     const c = document.createElement("span");
-    c.className = checks[item.id] ? "coin on" : "coin";
+    c.className = item.on ? "coin on" : "coin";
     c.textContent = item.emoji;
-    c.title = `${item.name}${checks[item.id] ? " (완료)" : ""}`;
+    c.title = `${item.name}${item.on ? " (완료)" : ""}`;
     box.appendChild(c);
   }
 }
 
-function renderItems(day) {
-  const rec = state.days[day] ?? { checks: {}, counts: {} };
+function renderItems(items) {
   const list = $("items");
   list.replaceChildren();
-  for (const item of activeItems(state, day)) {
-    const on = Boolean(rec.checks[item.id]);
+  if (!items.length) { renderLoading("선생님이 아직 매일 항목을 정하지 않았어요."); return; }
+  for (const item of items) {
     const li = document.createElement("li");
     li.className = "item";
-
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "check";
-    btn.setAttribute("aria-pressed", String(on));
+    btn.setAttribute("aria-pressed", String(item.on));
     btn.innerHTML = '<span class="emo"></span><span class="txt"><span class="name"></span><span class="meta"></span></span><span class="pts"></span><span class="box" aria-hidden="true"></span>';
     btn.querySelector(".emo").textContent = item.emoji;
     btn.querySelector(".name").textContent = item.name;
-    btn.querySelector(".meta").textContent = on ? "완료" : (item.kind === "count" ? "체크하면 건수를 적어요" : "체크하기");
-    btn.querySelector(".pts").textContent = `+${state.settings.points.check}`;
-    btn.querySelector(".box").textContent = on ? "✓" : "";
-    btn.addEventListener("click", () => commit(toggleCheck(state, today(), item.id)));
+    btn.querySelector(".meta").textContent = item.on ? "완료" : "체크하기";
+    btn.querySelector(".pts").textContent = item.pts;
+    btn.querySelector(".box").textContent = item.on ? "✓" : "";
+    btn.addEventListener("click", () => onCheck(item.id));
     li.appendChild(btn);
-
-    if (item.kind === "count" && on) {
-      const n = rec.counts[item.id] ?? 1;
-      const st = document.createElement("div");
-      st.className = "stepper";
-      st.innerHTML = '<span class="lbl">오늘 지원한 곳</span><button type="button" aria-label="한 건 빼기">−</button><output aria-live="polite"></output><button type="button" aria-label="한 건 더하기">+</button>';
-      st.querySelector("output").textContent = `${n}건`;
-      const [minus, plus] = st.querySelectorAll("button");
-      minus.addEventListener("click", () => commit(setCount(state, today(), item.id, n - 1)));
-      plus.addEventListener("click", () => commit(setCount(state, today(), item.id, n + 1)));
-      li.appendChild(st);
-    }
     list.appendChild(li);
   }
 }
-
-/* 메모: 입력을 멈추면 저장 */
-const memoInput = $("memo");
-let memoTimer;
-function saveMemo() {
-  clearTimeout(memoTimer);
-  const day = today();
-  if ((state.days[day]?.memo ?? "") === memoInput.value) return;
-  commit(setMemo(state, day, memoInput.value));
-  $("memoState").textContent = memoInput.value.trim() ? "저장했어요" : "";
-}
-memoInput.addEventListener("input", () => {
-  $("memoState").textContent = "쓰는 중…";
-  clearTimeout(memoTimer);
-  memoTimer = setTimeout(saveMemo, 600);
-});
-memoInput.addEventListener("blur", saveMemo);
-memoInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { saveMemo(); memoInput.blur(); } });
 
 /* 탭 */
 function go(name) {
@@ -171,6 +145,7 @@ function go(name) {
   });
   moveIndicator();
   window.scrollTo(0, 0);
+  if (name === "today") loadToday();
   if (name === "missions") loadMissions();
   if (name === "rewards") loadGems();
 }
@@ -187,10 +162,10 @@ function moveIndicator() {
 }
 window.addEventListener("resize", moveIndicator);
 
-/* 날짜가 바뀌면(새벽 4시) 다시 그린다 */
-let shownDay = today();
+/* 날짜가 바뀌면(새벽 4시) 서버에서 새 날을 받아 온다 */
 function checkDayChange() {
-  if (today() !== shownDay) { shownDay = today(); render(); }
+  if (document.body.classList.contains("locked")) return;
+  if (daily && localDay() !== daily.day) loadToday();
 }
 setInterval(checkDayChange, 60 * 1000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) checkDayChange(); });
@@ -221,6 +196,7 @@ function enterBoard(student, semester) {
   document.body.classList.remove("locked");
   render();
   moveIndicator();
+  loadToday();
 }
 
 function apply(step, { fromName = false } = {}) {
@@ -328,6 +304,7 @@ async function loadMissions() {
     const [m, g] = await Promise.all([authed({ action: "missions" }), authed({ action: "gallery" })]);
     if (!m.ok) { setMsg("missionMsg", m.message); return; }
     $("mPoints").textContent = m.points.balance;
+    setWallet(m.points);
     $("mEach").textContent = `+${m.missionPoints}`;
     const done = m.missions.filter((x) => x.done).length;
     $("mCount").textContent = `${done} / ${m.missions.length} 완료`;
@@ -517,6 +494,7 @@ async function loadGems() {
 function renderGems() {
   const { points, cost, ready, odds, summary } = gemInfo;
   $("gPoints").textContent = points.balance;
+  setWallet(points);
   const st = drawState(points, cost, ready);
   const btn = $("drawBtn");
   btn.disabled = !st.enabled;

@@ -205,11 +205,9 @@ label { display: block; }
 .stepper button { width: 38px; height: 34px; border-radius: 50%; border: 2px solid var(--gold-dark); background: radial-gradient(circle at 35% 30%, #ffe38a, var(--gold) 50%, var(--gold-deep)); font-size: 1.1rem; font-weight: 800; color: var(--wood-edge); cursor: pointer; }
 .stepper output { min-width: 50px; text-align: center; font-weight: 800; font-size: 1.05rem; color: var(--ink); }
 
-/* ── 메모: 양피지 ── */
-.memo-card { background: var(--parch); border: 2px solid var(--parch-dark); border-radius: 10px; padding: 12px; box-shadow: 0 4px 0 var(--parch-dark); }
+/* ── 입력칸(이름, 미션 인증): 양피지 ── */
 .memo { width: 100%; border: 2px dashed var(--parch-dark); background: rgba(255, 255, 255, .45); color: var(--ink); border-radius: 8px; padding: 12px; font-size: 1rem; }
 .memo::placeholder { color: #7f6232; }
-.memo-state { font-size: .88rem; color: #5c3d14; margin-top: 6px; min-height: 1.1em; }
 
 .check:focus-visible, .stepper button:focus-visible, .tabs button:focus-visible, .memo:focus-visible { outline: 3px solid var(--mint); outline-offset: 3px; }
 

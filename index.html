@@ -60,7 +60,7 @@
 
       <div class="table" aria-label="오늘 모은 금화">
         <div class="coins" id="coins"></div>
-        <div class="table-note"><b id="doneText">0 / 9</b> 금화 획득</div>
+        <div class="table-note"><b id="doneText">–</b> 금화 획득</div>
       </div>
 
       <div class="console">
@@ -74,22 +74,16 @@
               <span class="stamp" id="stamp" hidden>🏆</span>
             </div>
           </div>
-          <div class="parch"><label>지원</label><b id="applyCount">0건</b></div>
+          <div class="parch"><label>내 포인트</label><b id="myPoints">–</b></div>
         </div>
         <div class="console-note" id="nextGoal">모든 항목 체크</div>
       </div>
      </div>
 
      <div class="col-right">
+      <p class="tab-msg" id="todayMsg" role="alert"></p>
       <h2 class="section-title">매일 항목 <span id="itemCount"></span></h2>
-      <ul class="items" id="items"></ul>
-
-      <h2 class="section-title">한 줄 메모 <span class="hint">+5</span></h2>
-      <div class="memo-card">
-        <label class="sr-only" for="memo">오늘의 한 줄 메모</label>
-        <input id="memo" class="memo" type="text" maxlength="200" placeholder="오늘 한 일, 느낀 점을 한 줄로" autocomplete="off">
-        <div class="memo-state" id="memoState"></div>
-      </div>
+      <ul class="items" id="items"><li class="loading-card">오늘 항목을 불러오는 중…</li></ul>
      </div>
     </section>
 
